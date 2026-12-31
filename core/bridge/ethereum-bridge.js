@@ -1,3 +1,4 @@
+import {ConnectionError, TimeoutError} from 'sequelize';
 import EthereumClient from './ethereum/client.js';
 import logger from '../logger.js';
 import config from '../config/config.js';
@@ -35,8 +36,10 @@ class EthereumBridge {
      * websocket is down are recovered on the next pass.
      *
      * blocks newer than BRIDGE_ETHEREUM_BLOCK_CONFIRMATION_COUNT are never
-     * checkpointed: they are handled by the websocket listeners for latency and
-     * re-scanned on the next pass, so a reorg cannot drop an event for good.
+     * checkpointed. this scan is the only place where a burn is registered, so
+     * millix is paid out only for burns that are that many blocks deep: a burn
+     * dropped by a reorg before then is never seen. mints are also handled by
+     * the websocket listener for latency and re-scanned here.
      */
     async _processEventsFromLastKnownBlock() {
         let fromBlock;
@@ -103,13 +106,6 @@ class EthereumBridge {
                 throw err;
             })
             .on('connected', data => logger.debug(`[ethereum-bridge] connected to ws with session id ${data} for mint events`));
-
-        this.contract.events.UnwrapMillix({})
-            .on('data', this._onBurnStart.bind(this))
-            .on('error', err => {
-                throw err;
-            })
-            .on('connected', data => logger.debug(`[ethereum-bridge] connected to ws with session id ${data} for burn events`));
     }
 
     async _onMintFinished(event) {
@@ -131,6 +127,12 @@ class EthereumBridge {
         }
         catch (e) {
             logger.warn(`[ethereum-bridge] on burn wmlx: ${e}`);
+            // no websocket listener registers the burn a second time: when the
+            // database is unavailable leave the checkpoint where it is, so the
+            // next pass retries this block
+            if (e instanceof ConnectionError || e instanceof TimeoutError) {
+                throw e;
+            }
         }
     }
 
